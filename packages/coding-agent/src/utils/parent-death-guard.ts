@@ -34,9 +34,12 @@ export interface ParentDeathGuard {
 /**
  * Source of the detached supervisor. Kept as a string because it must run in a separate Node
  * process with no module resolution: it is passed to `--eval`.
+ *
+ * @internal Exported for testing.
  */
-const SUPERVISOR_SOURCE = `
+export const SUPERVISOR_SOURCE = `
 import { spawn } from "node:child_process";
+import { win32 } from "node:path";
 
 const targets = new Map();
 let armed = true;
@@ -55,6 +58,7 @@ const taskkill = (targetPid, force) => {
   const executable = root ? win32.join(root, "System32", "taskkill.exe") : "taskkill.exe";
   try {
     const child = spawn(executable, [...(force ? ["/F"] : []), "/T", "/PID", String(targetPid)], {
+      detached: true,
       stdio: "ignore",
       windowsHide: true,
     });

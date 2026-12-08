@@ -2,7 +2,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
+import { SUPERVISOR_SOURCE } from "../src/utils/parent-death-guard.ts";
 
 const workspaces: string[] = [];
 const spawned: number[] = [];
@@ -19,6 +21,7 @@ function alive(pid: number): boolean {
 	} catch {
 		return false;
 	}
+	if (process.platform === "win32") return true;
 	try {
 		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
 		return !state.startsWith("Z");
@@ -68,8 +71,8 @@ function guardedHostScript(guardModulePath: string, readyPath: string): string {
 	return [
 		'import { spawn } from "node:child_process";',
 		'import { writeFileSync } from "node:fs";',
-		`import { armParentDeathGuard } from ${JSON.stringify(guardModulePath)};`,
-		'const child = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1 << 30)"], { stdio: "ignore", detached: true });',
+		`import { armParentDeathGuard } from ${JSON.stringify(pathToFileURL(guardModulePath).href)};`,
+		'const child = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1 << 30)"], { stdio: "ignore", detached: true, windowsHide: true });',
 		"child.unref();",
 		"const guard = armParentDeathGuard(child.pid, 300);",
 		"if (!guard) throw new Error('guard unavailable');",
@@ -92,6 +95,7 @@ describe("parent-death guard", () => {
 		const host = spawn(process.execPath, ["--import", "tsx", hostFile], {
 			stdio: "ignore",
 			env: process.env,
+			windowsHide: true,
 		});
 		if (host.pid === undefined) throw new Error("host did not start");
 		spawned.push(host.pid);
@@ -120,7 +124,7 @@ describe("parent-death guard", () => {
 			[
 				'import { writeFileSync } from "node:fs";',
 				`import { armParentDeathGuard } from ${JSON.stringify(
-					path.resolve(__dirname, "../src/utils/parent-death-guard.ts"),
+					pathToFileURL(path.resolve(__dirname, "../src/utils/parent-death-guard.ts")).href,
 				)};`,
 				"const guard = armParentDeathGuard(process.pid, 300);",
 				"if (!guard) throw new Error('guard unavailable');",
@@ -136,9 +140,123 @@ describe("parent-death guard", () => {
 		const run = spawn(process.execPath, ["--import", "tsx", childScript], {
 			stdio: "ignore",
 			env: process.env,
+			windowsHide: true,
 		});
 		const code = await new Promise<number | null>((resolve) => run.once("exit", resolve));
 		expect(code).toBe(0);
 		expect(alive(run.pid as number)).toBe(false);
+	}, 30_000);
+
+	test("resolves System32 taskkill via win32.join on Windows disconnect", async () => {
+		const dir = workspace();
+		const preloadFile = path.join(dir, "win32-preload.mjs");
+		const callsFile = path.join(dir, "taskkill-calls.jsonl");
+		writeFileSync(
+			preloadFile,
+			[
+				'import childProcess from "node:child_process";',
+				'import { EventEmitter } from "node:events";',
+				'import { appendFileSync } from "node:fs";',
+				'import { syncBuiltinESMExports } from "node:module";',
+				"",
+				'Object.defineProperty(process, "platform", { value: "win32", configurable: true });',
+				'process.env.SystemRoot = "C:\\\\CustomWindows";',
+				"delete process.env.windir;",
+				"",
+				"const originalKill = process.kill.bind(process);",
+				"process.kill = (pid, signal) => {",
+				"\tif (pid === 42424) return true;",
+				"\treturn originalKill(pid, signal);",
+				"};",
+				"childProcess.spawn = (command, args, options) => {",
+				`\tappendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ command, args, options }) + "\\n", "utf8");`,
+				"\tconst child = new EventEmitter();",
+				"\tchild.unref = () => {};",
+				"\treturn child;",
+				"};",
+				"syncBuiltinESMExports();",
+			].join("\n"),
+			"utf8",
+		);
+
+		const supervisor = spawn(
+			process.execPath,
+			["--import", pathToFileURL(preloadFile).href, "--input-type=module", "--eval", SUPERVISOR_SOURCE],
+			{
+				stdio: ["ignore", "ignore", "pipe", "ipc"],
+				windowsHide: true,
+				env: {
+					...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+					...(process.env.windir ? { windir: process.env.windir } : {}),
+				},
+			},
+		);
+		if (supervisor.pid === undefined) throw new Error("supervisor did not start");
+		spawned.push(supervisor.pid);
+
+		let stderr = "";
+		supervisor.stderr?.setEncoding("utf8");
+		supervisor.stderr?.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+
+		const armed = new Promise<void>((resolve, reject) => {
+			const cleanup = () => {
+				supervisor.off("message", onMessage);
+				supervisor.off("error", onError);
+				supervisor.off("exit", onExit);
+			};
+			const onMessage = (message: unknown) => {
+				if (!message || typeof message !== "object") return;
+				const parsed = message as { type?: unknown; leaseId?: unknown; pid?: unknown };
+				if (parsed.type === "armed" && parsed.leaseId === "win-taskkill" && parsed.pid === 42424) {
+					cleanup();
+					resolve();
+				}
+			};
+			const onError = (error: Error) => {
+				cleanup();
+				reject(error);
+			};
+			const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+				cleanup();
+				reject(new Error(`supervisor exited before arming (code=${code}, signal=${signal}): ${stderr}`));
+			};
+			supervisor.on("message", onMessage);
+			supervisor.once("error", onError);
+			supervisor.once("exit", onExit);
+		});
+
+		supervisor.send({ type: "arm", leaseId: "win-taskkill", pid: 42424, graceMs: 25 });
+		await armed;
+
+		const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+			supervisor.once("error", reject);
+			supervisor.once("exit", (code, signal) => resolve([code, signal]));
+		});
+		supervisor.disconnect();
+
+		const [code, signal] = await exited;
+		expect(stderr).toBe("");
+		expect(code).toBe(0);
+		expect(signal).toBeNull();
+
+		const calls = readFileSync(callsFile, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as { command: string; args: string[]; options: Record<string, unknown> });
+		expect(calls).toEqual([
+			{
+				command: "C:\\CustomWindows\\System32\\taskkill.exe",
+				args: ["/T", "/PID", "42424"],
+				options: { detached: true, stdio: "ignore", windowsHide: true },
+			},
+			{
+				command: "C:\\CustomWindows\\System32\\taskkill.exe",
+				args: ["/F", "/T", "/PID", "42424"],
+				options: { detached: true, stdio: "ignore", windowsHide: true },
+			},
+		]);
 	}, 30_000);
 });
